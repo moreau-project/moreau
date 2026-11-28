@@ -230,25 +230,23 @@ x_opt, = layer(q_val)
 
 For CVXPYlayers 1.3.0 with Moreau 0.5.0:
 
-| Layer frontend | Constructor `max_iter` and `ipm_settings` | Per-call `max_iter` and `ipm_settings` |
-|---|---|---|
-| PyTorch (eager, CPU) | Supported | Use the constructor. The CPU solver ignores a per-call `max_iter`. |
-| PyTorch (`torch.compile`, CPU) | Supported | Supported for settings fixed at trace time. |
-| JAX (CPU, including `jax.jit`) | Supported | Use the constructor. A per-call `max_iter` may be ignored or affect a later solve. |
-| JAX (CUDA native FFI) | Not applied | Not applied |
-| MLX (CPU) | Supported | Supported |
+| Option | PyTorch eager (CPU) | `torch.compile` (CPU) | JAX (CPU) | JAX (CUDA FFI) | MLX (CPU) |
+|---|---|---|---|---|---|
+| `max_iter` | Constructor | Both | Constructor | Neither | Both |
+| `ipm_settings` | Constructor | Both | Constructor | Neither | Both |
+| `warm_start=True` | Per call | Per call | Per call | Per call | Neither |
 
-On the CPU paths that require constructor options, create a separate layer
-for each configuration. On paths that support overrides, a per-call
-`ipm_settings` replaces the constructor entry rather than merging its fields.
+`max_iter` and `ipm_settings` go in `solver_args`; `warm_start` is a separate
+call keyword. JAX does not update its warm-start cache inside `jax.jit`.
+With `torch.compile`, override values are fixed at trace time.
+Per-call `ipm_settings` replaces the constructor entry rather than merging it.
 
-| Option | Where to set it |
-|---|---|
-| `solver="MOREAU"` | Layer constructor keyword; selects the layer backend. |
-| `solver_args={"solver": "ipm"}` | Constructor `solver_args`; selects an algorithm within Moreau. |
-| `max_iter` | Constructor `solver_args`, or per-call `solver_args` where supported above. |
-| `ipm_settings` (e.g. `tol_gap_abs`, `tol_gap_rel`, `tol_feas`) | Same as `max_iter`. |
-| `warm_start=True` | Call keyword on PyTorch and JAX, separate from `solver_args`. |
+Eager PyTorch on CPU ignores a per-call `max_iter`. JAX on CPU may ignore it
+or carry it into a later solve, including with `jax.jit`. For those paths,
+create a separate layer for each configuration.
+
+Select the backend with `solver="MOREAU"` at layer construction. To select
+IPM within Moreau, use `solver_args={"solver": "ipm"}` at construction.
 
 ---
 
