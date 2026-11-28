@@ -211,30 +211,42 @@ print(grads.shape)  # (64, 5)
 
 ## Solver Arguments
 
-Pass solver-specific options through `solver_args` — either at construction time (applied to every call) or per-call (overrides defaults). Top-level {py:class}`~moreau.Settings` fields are passed directly; IPM-specific settings go in a nested `ipm_settings` dict:
+Set Moreau defaults in the layer constructor. Pass top-level {py:class}`~moreau.Settings`
+fields directly and put IPM options in `ipm_settings`:
 
 ```python
-# At construction time (defaults for all forward calls)
 layer = CvxpyLayer(
     problem, parameters=[q], variables=[x],
     solver="MOREAU",
     solver_args={
-        "device": "cuda",
+        "max_iter": 500,
         "ipm_settings": {"tol_gap_abs": 1e-6, "tol_feas": 1e-6},
     },
 )
-
-# Per-call overrides (PyTorch)
-x_opt, = layer(q_val, solver_args={"max_iter": 500, "verbose": True})
-
-# Per-call overrides (JAX)
-x_opt, = layer(q_val, solver_args={"max_iter": 500})
-
-# IPM tolerances and KKT method via ipm_settings dict
-x_opt, = layer(q_val, solver_args={
-    "ipm_settings": {"tol_gap_abs": 1e-4, "direct_solve_method": "qdldl"},
-})
+x_opt, = layer(q_val)
 ```
+
+### When to Set Options
+
+For CVXPYlayers 1.3.0 with Moreau 0.5.0:
+
+| Option | PyTorch eager (CPU) | `torch.compile` (CPU) | JAX (CPU) | JAX (CUDA FFI) | MLX (CPU) |
+|---|---|---|---|---|---|
+| `max_iter` | Constructor | Both | Constructor | Neither | Both |
+| `ipm_settings` | Constructor | Both | Constructor | Neither | Both |
+| `warm_start=True` | Per call | Per call | Per call | Per call | Neither |
+
+`max_iter` and `ipm_settings` go in `solver_args`; `warm_start` is a separate
+call keyword. JAX does not update its warm-start cache inside `jax.jit`.
+With `torch.compile`, override values are fixed at trace time.
+Per-call `ipm_settings` replaces the constructor entry rather than merging it.
+
+Eager PyTorch on CPU ignores a per-call `max_iter`. JAX on CPU may ignore it
+or carry it into a later solve, including with `jax.jit`. For those paths,
+create a separate layer for each configuration.
+
+Select the backend with `solver="MOREAU"` at layer construction. To select
+IPM within Moreau, use `solver_args={"solver": "ipm"}` at construction.
 
 ---
 
