@@ -55,8 +55,6 @@ struct Info {
     BatchedVector ktratio;            // κ/τ ratio [batchSize]
 
     // Previous iteration metrics
-    BatchedVector prev_cost_primal;   // Previous primal objective [batchSize]
-    BatchedVector prev_cost_dual;     // Previous dual objective [batchSize]
     BatchedVector prev_res_primal;    // Previous primal residual [batchSize]
     BatchedVector prev_res_dual;      // Previous dual residual [batchSize]
     BatchedVector prev_gap_abs;       // Previous absolute gap [batchSize]
@@ -106,8 +104,6 @@ struct Info {
           gap_abs(1, batchSize),
           gap_rel(1, batchSize),
           ktratio(1, batchSize),
-          prev_cost_primal(1, batchSize),
-          prev_cost_dual(1, batchSize),
           prev_res_primal(1, batchSize),
           prev_res_dual(1, batchSize),
           prev_gap_abs(1, batchSize),
@@ -179,8 +175,6 @@ struct Info {
           gap_abs(std::move(other.gap_abs)),
           gap_rel(std::move(other.gap_rel)),
           ktratio(std::move(other.ktratio)),
-          prev_cost_primal(std::move(other.prev_cost_primal)),
-          prev_cost_dual(std::move(other.prev_cost_dual)),
           prev_res_primal(std::move(other.prev_res_primal)),
           prev_res_dual(std::move(other.prev_res_dual)),
           prev_gap_abs(std::move(other.prev_gap_abs)),
@@ -231,8 +225,6 @@ struct Info {
             gap_abs = std::move(other.gap_abs);
             gap_rel = std::move(other.gap_rel);
             ktratio = std::move(other.ktratio);
-            prev_cost_primal = std::move(other.prev_cost_primal);
-            prev_cost_dual = std::move(other.prev_cost_dual);
             prev_res_primal = std::move(other.prev_res_primal);
             prev_res_dual = std::move(other.prev_res_dual);
             prev_gap_abs = std::move(other.prev_gap_abs);
@@ -437,7 +429,6 @@ struct Info {
                res_primal.memoryUsage() + res_dual.memoryUsage() +
                res_primal_inf.memoryUsage() + res_dual_inf.memoryUsage() +
                gap_abs.memoryUsage() + gap_rel.memoryUsage() + ktratio.memoryUsage() +
-               prev_cost_primal.memoryUsage() + prev_cost_dual.memoryUsage() +
                prev_res_primal.memoryUsage() + prev_res_dual.memoryUsage() +
                prev_gap_abs.memoryUsage() + prev_gap_rel.memoryUsage();
     }
