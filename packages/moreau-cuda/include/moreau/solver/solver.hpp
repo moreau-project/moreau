@@ -555,7 +555,8 @@ public:
         Variables& lhs,
         const Variables& rhs,
         bool is_affine_step,
-        cudaStream_t stream = 0
+        cudaStream_t stream = 0,
+        bool reuse_tau_den = false
     );
 
     /**
@@ -783,6 +784,8 @@ public:
     void runIPMLoop(cudaStream_t stream = 0);
 
 private:
+    void computeTauStep(Variables& lhs, const Variables& rhs, bool reuse_tau_den, cudaStream_t stream);
+
     /**
      * @brief Copy problem data from device pointers into internal structures
      */

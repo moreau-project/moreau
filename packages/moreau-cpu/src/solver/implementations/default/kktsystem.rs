@@ -31,6 +31,9 @@ pub struct DefaultKKTSystem<T: FloatT> {
     x2: Vec<T>,
     z2: Vec<T>,
 
+    // Shared by the affine and combined directions of one KKT update.
+    affine_tau_den: Option<T>,
+
     // work vectors for assembling/dissambling vectors
     workx: Vec<T>,
     workz: Vec<T>,
@@ -136,6 +139,7 @@ where
             z1,
             x2,
             z2,
+            affine_tau_den: None,
             workx,
             workz,
             work_conic,
@@ -180,6 +184,8 @@ where
         cones: &mut CompositeCone<T>,
         settings: &DefaultSettings<T>,
     ) -> bool {
+        self.affine_tau_den = None;
+
         // update the linear solver with new cones
         let is_success = self
             .kktsolver
@@ -334,13 +340,22 @@ where
                 + data.b.dot(z1)
                 + two * data.P.sym_up().quad_form(ξ, x1);
 
-            // offset ξ for the quadratic form in the denominator
-            let ξ_minus_x2 = ξ; //alias to ξ, same as workx
-            ξ_minus_x2.axpby(-T::one(), x2, T::one());
-
-            let mut tau_den = variables.κ / variables.τ - data.q.dot(x2) - data.b.dot(z2);
-            tau_den += data.P.sym_up().quad_form(ξ_minus_x2, ξ_minus_x2)
-                - data.P.sym_up().quad_form(x2, x2);
+            let cached_den = self.affine_tau_den.take();
+            let tau_den = if let (StepDirection::Combined, Some(den)) = (step_direction, cached_den)
+            {
+                den
+            } else {
+                let ξ_minus_x2 = ξ;
+                ξ_minus_x2.axpby(-T::one(), x2, T::one());
+                let base = variables.κ / variables.τ - data.q.dot(x2) - data.b.dot(z2);
+                let den = base
+                    + (data.P.sym_up().quad_form(ξ_minus_x2, ξ_minus_x2)
+                        - data.P.sym_up().quad_form(x2, x2));
+                if step_direction == StepDirection::Affine {
+                    self.affine_tau_den = Some(den);
+                }
+                den
+            };
 
             // solve for (Δx,Δz)
             // -----------
