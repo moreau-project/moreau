@@ -44,11 +44,9 @@ pub struct DefaultKKTSystem<T: FloatT> {
     // "zero allocations inside iteration loops" rule. All consumers
     // truncate-or-resize to the current cone's k via `[..k]` slicing or
     // `resize`; never reallocate.
-    xcone_scratch_c_j: Vec<T>,
     xcone_scratch_work: Vec<T>,
     xcone_scratch_gather: Vec<T>,
     xcone_scratch_hs_dx: Vec<T>,
-    xcone_scratch_work2: Vec<T>,
 }
 
 impl<T> DefaultKKTSystem<T>
@@ -143,11 +141,9 @@ where
             workx,
             workz,
             work_conic,
-            xcone_scratch_c_j: vec![T::zero(); max_xcone_k],
             xcone_scratch_work: vec![T::zero(); max_xcone_k],
             xcone_scratch_gather: vec![T::zero(); max_xcone_k],
             xcone_scratch_hs_dx: vec![T::zero(); max_xcone_k],
-            xcone_scratch_work2: vec![T::zero(); max_xcone_k],
         }
     }
 }
@@ -242,13 +238,13 @@ where
         // cone.Δs_from_Δz_offset(rhs.z_x[rng], x[J])` (cone's z = x[J]).
         if !self.dir_cones.is_empty() {
             let dir_cones = &mut self.dir_cones;
-            let c_j_buf = &mut self.xcone_scratch_c_j;
             let work_buf = &mut self.xcone_scratch_work;
             let gather_buf = &mut self.xcone_scratch_gather;
             let mut off = 0usize;
             for entry in dir_cones.iter_mut() {
                 let k = entry.indices.len();
-                let c_j = &mut c_j_buf[..k];
+                // Keep c_J in the output until the dual step is recovered.
+                let c_j = &mut lhs.z_x[off..off + k];
                 match step_direction {
                     StepDirection::Affine => {
                         entry
@@ -309,24 +305,6 @@ where
             // solve for Δs from Δz
             cones.mul_Hs(&mut lhs.s, &lhs.z, workz);
             lhs.s.axpby(-T::one(), Δs_const_term, -T::one());
-
-            // Direct-x Δz_J recovery. The complementarity linearization
-            //   Hs_inv_J · Δx[J] + Δz_J = -c_J
-            // gives Δz_J = -Hs_inv_J (E_J Δx) - c_J, mirroring the slack
-            // recovery `Δs = -Hs Δz - c_slack` with primal/dual swapped.
-            recover_direct_x_dual(
-                &mut self.dir_cones,
-                &mut lhs.z_x,
-                &lhs.x,
-                rhs,
-                variables,
-                step_direction,
-                &mut self.xcone_scratch_c_j,
-                &mut self.xcone_scratch_work,
-                &mut self.xcone_scratch_gather,
-                &mut self.xcone_scratch_hs_dx,
-                &mut self.xcone_scratch_work2,
-            );
         } else {
             // solve for Δτ.
             // -----------
@@ -374,23 +352,16 @@ where
             // solve for Δκ
             // --------------
             lhs.κ = -(rhs.κ + variables.κ * lhs.τ) / variables.τ;
-
-            // Direct-x Δz_J recovery — mirror of slack `Δs = -Hs Δz - c`
-            // with primal/dual swapped.
-            recover_direct_x_dual(
-                &mut self.dir_cones,
-                &mut lhs.z_x,
-                &lhs.x,
-                rhs,
-                variables,
-                step_direction,
-                &mut self.xcone_scratch_c_j,
-                &mut self.xcone_scratch_work,
-                &mut self.xcone_scratch_gather,
-                &mut self.xcone_scratch_hs_dx,
-                &mut self.xcone_scratch_work2,
-            );
         }
+
+        recover_direct_x_dual(
+            &mut self.dir_cones,
+            &mut lhs.z_x,
+            &lhs.x,
+            &mut self.xcone_scratch_work,
+            &mut self.xcone_scratch_gather,
+            &mut self.xcone_scratch_hs_dx,
+        );
 
         // we don't check the validity of anything
         // after the KKT solve, so just return is_success
@@ -462,21 +433,14 @@ where
 /// `Δz_J = -Hs_inv_J (E_J Δx) - c_J`. `cone.mul_Hs` applied to gathered
 /// `Δx[J]` gives `Hs_inv_J Δx[J]` because `update_scaling` was called
 /// with swapped (z_J, x[J]) args (so cone's Hs = z/x = Hs_inv).
-#[allow(clippy::too_many_arguments)]
+/// On entry, `lhs_z_x` holds the offsets used to assemble the reduced RHS.
 fn recover_direct_x_dual<T: FloatT>(
     dir_cones: &mut CompositeXCone<T>,
     lhs_z_x: &mut [T],
     lhs_x: &[T],
-    rhs: &DefaultVariables<T>,
-    variables: &DefaultVariables<T>,
-    step_direction: StepDirection,
-    // Preallocated scratch sized to max(dir_cones[i].indices.len()); sliced
-    // to [..k] per cone. See DefaultKKTSystem::xcone_scratch_*.
-    c_j_buf: &mut [T],
     work_buf: &mut [T],
     gather_buf: &mut [T],
     hs_dx_buf: &mut [T],
-    work2_buf: &mut [T],
 ) {
     if dir_cones.is_empty() {
         return;
@@ -492,32 +456,8 @@ fn recover_direct_x_dual<T: FloatT>(
         let work = &mut work_buf[..k];
         entry.cone.direct_x_mul_Hs(hs_dx, dx_gather, work);
 
-        // c_J per step_direction
-        let c_j = &mut c_j_buf[..k];
-        match step_direction {
-            StepDirection::Affine => {
-                entry
-                    .cone
-                    .direct_x_affine_offset(c_j, &variables.z_x[off..off + k]);
-            }
-            StepDirection::Combined | StepDirection::Centering => {
-                // Reuse `dx_gather` slot for `x_gather` — these uses don't
-                // overlap (dx_gather is consumed by mul_Hs above before this).
-                let x_gather = dx_gather;
-                for (i, &idx) in entry.indices.iter().enumerate() {
-                    x_gather[i] = variables.x[idx];
-                }
-                let work2 = &mut work2_buf[..k];
-                entry
-                    .cone
-                    .direct_x_combined_offset(c_j, &rhs.z_x[off..off + k], work2, x_gather);
-            }
-        }
-
-        // lhs.z_x[rng] = -Hs · Δx - c_j  (mirror of slack
-        // `Δs = -Hs·Δz - c_slack`)
-        for i in 0..k {
-            lhs_z_x[off + i] = -hs_dx[i] - c_j[i];
+        for (offset, &h_dx) in lhs_z_x[off..off + k].iter_mut().zip(hs_dx.iter()) {
+            *offset = -h_dx - *offset;
         }
         off += k;
     }
