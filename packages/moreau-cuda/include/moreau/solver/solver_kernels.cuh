@@ -79,9 +79,6 @@ void update_info_kernel(
     const double* x,
     const double* z,
     const double* s,
-    const double* z_x,                 // [totalXConeNumel * batchSize] or nullptr
-    const int64_t* d_xcone_indices,    // [totalXConeNumel] or nullptr
-    int64_t totalXConeNumel,           // 0 when no direct-x cones
     const double* normb_cached,
     const double* normq_cached,
     const double* d,

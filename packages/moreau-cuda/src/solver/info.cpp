@@ -102,12 +102,6 @@ void Info::update(const SolverData& data, const Variables& variables, const Resi
     cudaMemcpyAsync(prev_gap_abs.data(), gap_abs.data(), sizeof(double) * gap_abs.batchSize(), cudaMemcpyDeviceToDevice, stream);
     cudaMemcpyAsync(prev_gap_rel.data(), gap_rel.data(), sizeof(double) * gap_rel.batchSize(), cudaMemcpyDeviceToDevice, stream);
 
-    // Direct-x metadata for the primal-inf certificate denominator.
-    // Both pointers are nullptr (and totalXConeNumel == 0) on slack-only runs.
-    const int64_t total_xcone_numel = variables.totalXConeNumel();
-    const double* z_x_ptr = (total_xcone_numel > 0) ? variables.z_x.data() : nullptr;
-    const int64_t* xcone_idx_ptr = (total_xcone_numel > 0) ? data.cones.d_xcone_indices : nullptr;
-
     // Update convergence metrics using kernel
     update_info_kernel(
         cost_primal.data(),
@@ -133,9 +127,6 @@ void Info::update(const SolverData& data, const Variables& variables, const Resi
         variables.x.data(),
         variables.z.data(),
         variables.s.data(),
-        z_x_ptr,
-        xcone_idx_ptr,
-        total_xcone_numel,
         data.normb.data(),
         data.normq.data(),
         data.equilibration.d.data(),
