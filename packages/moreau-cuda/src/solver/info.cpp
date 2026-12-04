@@ -95,8 +95,6 @@ static void print_banner(bool verbose) {
 
 void Info::update(const SolverData& data, const Variables& variables, const Residuals& residuals, cudaStream_t stream) {
     // Store previous iteration values
-    cudaMemcpyAsync(prev_cost_primal.data(), cost_primal.data(), sizeof(double) * cost_primal.batchSize(), cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(prev_cost_dual.data(), cost_dual.data(), sizeof(double) * cost_dual.batchSize(), cudaMemcpyDeviceToDevice, stream);
     cudaMemcpyAsync(prev_res_primal.data(), res_primal.data(), sizeof(double) * res_primal.batchSize(), cudaMemcpyDeviceToDevice, stream);
     cudaMemcpyAsync(prev_res_dual.data(), res_dual.data(), sizeof(double) * res_dual.batchSize(), cudaMemcpyDeviceToDevice, stream);
     cudaMemcpyAsync(prev_gap_abs.data(), gap_abs.data(), sizeof(double) * gap_abs.batchSize(), cudaMemcpyDeviceToDevice, stream);
@@ -453,6 +451,14 @@ void Info::post_process(const Residuals& residuals, const Settings& settings, cu
     // Sync status to host to check which batches need post-processing
     sync_status_to_host(stream);
 
+    const auto needs_reduced_check = [](SolverStatus value) {
+        return value == SolverStatus::NumericalError || value == SolverStatus::InsufficientProgress ||
+               value == SolverStatus::MaxIterations || value == SolverStatus::MaxTime;
+    };
+    if (std::none_of(status.begin(), status.end(), needs_reduced_check)) {
+        return;
+    }
+
     // Batch copy all metrics for all batches at once (instead of per-batch copies)
     std::vector<double> gap_abs_host(batchSize);
     std::vector<double> gap_rel_host(batchSize);
@@ -478,10 +484,7 @@ void Info::post_process(const Residuals& residuals, const Settings& settings, cu
     // For each batch, if solver terminated with an error, max iterations, or max time
     // without converging, check if we meet "almost" convergence criteria (reduced tolerances)
     for (int64_t b = 0; b < batchSize; b++) {
-        bool is_errored = (status[b] == SolverStatus::NumericalError ||
-                           status[b] == SolverStatus::InsufficientProgress);
-
-        if (is_errored || status[b] == SolverStatus::MaxIterations || status[b] == SolverStatus::MaxTime) {
+        if (needs_reduced_check(status[b])) {
             // Use batched host data
             double gap_abs_val = gap_abs_host[b];
             double gap_rel_val = gap_rel_host[b];
