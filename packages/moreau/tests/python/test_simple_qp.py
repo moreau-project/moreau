@@ -75,6 +75,25 @@ def test_simple_qp():
     assert result.x[1] <= 2.0 + 1e-6  # x₂ <= 2
 
 
+def test_large_dual_iterate_on_feasible_qp(device):
+    # The four inequalities sum to 0 <= 0, so each is tight. The
+    # minimum-norm solution is the feasible point with zero mean.
+    P = sparse.eye(4, format="csr")
+    A = P - P[[1, 2, 3, 0]]
+    b = np.array([15000.0, -15000.0, 35000.0, -35000.0])
+    solver = moreau.Solver(
+        P,
+        np.zeros(4),
+        A,
+        b,
+        cones=moreau.Cones(num_nonneg_cones=4),
+        settings=moreau.Settings(device=device, solver="ipm"),
+    )
+    solution = solver.solve()
+    assert solver.info.status == moreau.SolverStatus.Solved
+    np.testing.assert_allclose(solution.x, [12500, -2500, 12500, -22500], rtol=1e-7)
+
+
 def test_solver_dimensions_with_batch_hint():
     """Test Solver dimension properties"""
 

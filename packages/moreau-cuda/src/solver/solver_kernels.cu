@@ -103,49 +103,6 @@ __device__ double norm_inf_scaled_device(
 }
 
 /**
- * @brief Compute ‖z_x .* dinv[J]‖_2 where J is gathered through d_xcone_indices.
- *
- * Mirror of `norm_scaled_device` for the direct-x dual: each entry of `z_x`
- * pairs with `x[idx]`, so the dual unscaling factor is `dinv[idx]`.
- * Returns 0 when totalXConeNumel == 0; result is meaningful only on tid 0.
- */
-__device__ double norm_zx_scaled_dinv_device(
-    const double* z_x,                  // [batch * totalXConeNumel + k]
-    const double* dinv,                 // [batch * n + idx]
-    const int64_t* xcone_indices,       // length totalXConeNumel
-    int64_t totalXConeNumel,
-    int64_t batch_offset_zx,
-    int64_t batch_offset_n
-) {
-    double local_sum = 0.0;
-    int tid = threadIdx.x;
-
-    for (int64_t k = tid; k < totalXConeNumel; k += blockDim.x) {
-        int64_t idx = xcone_indices[k];
-        double val = z_x[batch_offset_zx + k] * dinv[batch_offset_n + idx];
-        local_sum += val * val;
-    }
-
-    if (blockDim.x == 32) {
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            local_sum += __shfl_down_sync(0xffffffff, local_sum, offset);
-        }
-        return (tid == 0) ? sqrt(local_sum) : 0.0;
-    } else {
-        __shared__ double shared_sum_zx[NORM_REDUCTION_THREADS];
-        shared_sum_zx[tid] = local_sum;
-        __syncthreads();
-        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-            if (tid < stride) {
-                shared_sum_zx[tid] += shared_sum_zx[tid + stride];
-            }
-            __syncthreads();
-        }
-        return (tid == 0) ? sqrt(shared_sum_zx[0]) : 0.0;
-    }
-}
-
-/**
  * @brief Update solver information metrics kernel
  *
  * One block per batch, computes all convergence metrics
@@ -174,9 +131,6 @@ __global__ void update_info_kernel_impl(
     const double* __restrict__ x,
     const double* __restrict__ z,
     const double* __restrict__ s,
-    const double* __restrict__ z_x,
-    const int64_t* __restrict__ d_xcone_indices,
-    int64_t totalXConeNumel,
     const double* __restrict__ normb_cached,
     const double* __restrict__ normq_cached,
     const double* __restrict__ d,
@@ -218,24 +172,11 @@ __global__ void update_info_kernel_impl(
     double normq = normq_cached[batch];
 
     // Infeasibility residuals
-    double rx_inf_norm = norm_scaled_device(rx_inf, dinv, n, batch_offset_n) * c_inv;
+    // Keep the same objective scaling as dot_bz in the certificate test.
+    double res_p_inf = norm_scaled_device(rx_inf, dinv, n, batch_offset_n);
     double rz_inf_norm = norm_scaled_device(rz_inf, einv, m, batch_offset_m);
     double Px_norm = norm_scaled_device(Px, dinv, n, batch_offset_n);
 
-    // Direct-x dual `z_x` contributes to the primal-infeasibility certificate
-    // `‖A^T z − Σ_J E_J^T z_x‖ → 0` and pairs with `x[J]` (so it unscales by
-    // `dinv[J]`). Without this term in the relative-residual denominator,
-    // a certificate with small `‖z‖` but large `‖z_x‖` can fail the relative
-    // test even when the absolute residual is well below tolerance.
-    double norm_zx_dinv_cinv = 0.0;
-    if (totalXConeNumel > 0 && z_x != nullptr && d_xcone_indices != nullptr) {
-        int64_t batch_offset_zx = batch * totalXConeNumel;
-        norm_zx_dinv_cinv = norm_zx_scaled_dinv_device(
-            z_x, dinv, d_xcone_indices, totalXConeNumel,
-            batch_offset_zx, batch_offset_n) * c_inv;
-    }
-
-    double res_p_inf = rx_inf_norm / fmax(1.0, normz + norm_zx_dinv_cinv);
     double res_d_inf = fmax(
         Px_norm / fmax(1.0, normx),
         rz_inf_norm / fmax(1.0, normx + norms)
@@ -298,9 +239,6 @@ void update_info_kernel(
     const double* x,
     const double* z,
     const double* s,
-    const double* z_x,
-    const int64_t* d_xcone_indices,
-    int64_t totalXConeNumel,
     const double* normb_cached,
     const double* normq_cached,
     const double* d,
@@ -315,9 +253,7 @@ void update_info_kernel(
 ) {
     // Use 32 threads (warp shuffle reduction) for small problems,
     // 256 threads (shared memory reduction) for larger ones.
-    // A single warp can stride over max(n, m, totalXConeNumel) elements efficiently.
     int64_t max_dim = (n > m) ? n : m;
-    if (totalXConeNumel > max_dim) max_dim = totalXConeNumel;
     int threadsPerBlock = (max_dim <= 512) ? 32 : 256;
     int numBlocks = batchSize;
 
@@ -326,7 +262,6 @@ void update_info_kernel(
         res_primal_inf, res_dual_inf, gap_abs, gap_rel, ktratio,
         rx, rz, rtau, dot_qx, dot_bz, tau, kappa, dot_xPx,
         rx_inf, rz_inf, Px, x, z, s,
-        z_x, d_xcone_indices, totalXConeNumel,
         normb_cached, normq_cached,
         d, dinv, e, einv, c,
         n, m, batchSize);
