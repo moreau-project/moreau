@@ -828,11 +828,51 @@ void CompiledSolver::computeCachedNorms(cudaStream_t stream) {
     );
 }
 
+void CompiledSolver::computeTauStep(
+    Variables& lhs, const Variables& rhs, bool reuse_tau_den, cudaStream_t stream
+) {
+    // Fused numerator: ξ=x/τ, tau_num = (rτ - rκ/τ) + q'x1 + b'z1  (3 → 1 kernel)
+    fused_tau_numerator_base_kernel(
+        ξ.data(), tau_num_work.data(),
+        variables.x.data(), variables.τ.data(),
+        rhs.τ.data(), rhs.κ.data(),
+        data.q.data(), x1.data(), data.b.data(), z1.data(),
+        data.n, data.m, data.batchSize, stream);
+
+    // tau_num_work += 2 * ξ'P*x1 (QP only)
+    if (data.P.nnz() > 0) {
+        quad_form_symmetric_batched(ξ_P_x1, &data.P, ξ, x1, quad_form_temp, stream);
+        axpby(tau_num_work, 2.0, ξ_P_x1, 1.0, stream);
+    }
+
+    if (!reuse_tau_den) {
+        // Fused denominator: tau_den = κ/τ - q'x2 - b'z2  (2 → 1 kernel)
+        fused_tau_denominator_base_kernel(
+            tau_den_work.data(),
+            variables.κ.data(), variables.τ.data(),
+            data.q.data(), x2.data(), data.b.data(), z2.data(),
+            data.n, data.m, data.batchSize, stream);
+
+        // Fused double quad form: tau_den += (ξ-x2)'P(ξ-x2) - x2'Px2  (4 → 1 kernel, QP only)
+        if (data.P.nnz() > 0) {
+            fused_double_quad_form_kernel(
+                tau_den_work.data(),
+                data.P.rowOffsets(), data.P.colIndices(), data.P.values(),
+                ξ.data(), x2.data(),
+                data.n, data.P.nnz(), data.batchSize, stream);
+        }
+    }
+
+    // lhs.τ = tau_num / tau_den (with safeguard for near-zero tau_den)
+    safe_elementwise_div(lhs.τ, tau_num_work, tau_den_work, 1e-14, stream);
+}
+
 bool CompiledSolver::solveKKT(
     Variables& lhs,
     const Variables& rhs,
     bool is_affine_step,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool reuse_tau_den
 ) {
     // Implementation based on Clarabel.rs KKTSystem::solve
 
@@ -935,38 +975,7 @@ bool CompiledSolver::solveKKT(
 
     // Step 2: Solve for Δτ
     // ---------------------------------------------------
-    // Fused numerator: ξ=x/τ, tau_num = (rτ - rκ/τ) + q'x1 + b'z1  (3 → 1 kernel)
-    fused_tau_numerator_base_kernel(
-        ξ.data(), tau_num_work.data(),
-        variables.x.data(), variables.τ.data(),
-        rhs.τ.data(), rhs.κ.data(),
-        data.q.data(), x1.data(), data.b.data(), z1.data(),
-        data.n, data.m, data.batchSize, stream);
-
-    // tau_num_work += 2 * ξ'P*x1 (QP only)
-    if (data.P.nnz() > 0) {
-        quad_form_symmetric_batched(ξ_P_x1, &data.P, ξ, x1, quad_form_temp, stream);
-        axpby(tau_num_work, 2.0, ξ_P_x1, 1.0, stream);
-    }
-
-    // Fused denominator: tau_den = κ/τ - q'x2 - b'z2  (2 → 1 kernel)
-    fused_tau_denominator_base_kernel(
-        tau_den_work.data(),
-        variables.κ.data(), variables.τ.data(),
-        data.q.data(), x2.data(), data.b.data(), z2.data(),
-        data.n, data.m, data.batchSize, stream);
-
-    // Fused double quad form: tau_den += (ξ-x2)'P(ξ-x2) - x2'Px2  (4 → 1 kernel, QP only)
-    if (data.P.nnz() > 0) {
-        fused_double_quad_form_kernel(
-            tau_den_work.data(),
-            data.P.rowOffsets(), data.P.colIndices(), data.P.values(),
-            ξ.data(), x2.data(),
-            data.n, data.P.nnz(), data.batchSize, stream);
-    }
-
-    // lhs.τ = tau_num / tau_den (with safeguard for near-zero tau_den)
-    safe_elementwise_div(lhs.τ, tau_num_work, tau_den_work, 1e-14, stream);
+    computeTauStep(lhs, rhs, reuse_tau_den, stream);
 
     // Step 3: Solve for (Δx, Δz)
     // ---------------------------------------------------
@@ -1190,38 +1199,7 @@ bool CompiledSolver::solveKKTFromPrecomputed(
 
     // Step 2: Solve for Δτ (x1, z1, x2, z2 are precomputed)
     // ---------------------------------------------------
-    // Fused numerator: ξ=x/τ, tau_num = (rτ - rκ/τ) + q'x1 + b'z1  (3 → 1 kernel)
-    fused_tau_numerator_base_kernel(
-        ξ.data(), tau_num_work.data(),
-        variables.x.data(), variables.τ.data(),
-        rhs.τ.data(), rhs.κ.data(),
-        data.q.data(), x1.data(), data.b.data(), z1.data(),
-        data.n, data.m, data.batchSize, stream);
-
-    // tau_num_work += 2 * ξ'P*x1 (QP only)
-    if (data.P.nnz() > 0) {
-        quad_form_symmetric_batched(ξ_P_x1, &data.P, ξ, x1, quad_form_temp, stream);
-        axpby(tau_num_work, 2.0, ξ_P_x1, 1.0, stream);
-    }
-
-    // Fused denominator: tau_den = κ/τ - q'x2 - b'z2  (2 → 1 kernel)
-    fused_tau_denominator_base_kernel(
-        tau_den_work.data(),
-        variables.κ.data(), variables.τ.data(),
-        data.q.data(), x2.data(), data.b.data(), z2.data(),
-        data.n, data.m, data.batchSize, stream);
-
-    // Fused double quad form: tau_den += (ξ-x2)'P(ξ-x2) - x2'Px2  (4 → 1 kernel, QP only)
-    if (data.P.nnz() > 0) {
-        fused_double_quad_form_kernel(
-            tau_den_work.data(),
-            data.P.rowOffsets(), data.P.colIndices(), data.P.values(),
-            ξ.data(), x2.data(),
-            data.n, data.P.nnz(), data.batchSize, stream);
-    }
-
-    // lhs.τ = tau_num / tau_den (with safeguard for near-zero tau_den)
-    safe_elementwise_div(lhs.τ, tau_num_work, tau_den_work, 1e-14, stream);
+    computeTauStep(lhs, rhs, false, stream);
 
     // Step 3: Solve for (Δx, Δz)
     // ---------------------------------------------------
@@ -2208,7 +2186,7 @@ void CompiledSolver::runIPMLoop(cudaStream_t stream) {
 
         // Solve KKT for combined step
         PROFILE_START();
-        is_kkt_solve_success = solveKKT(step_lhs, step_rhs, false, stream);
+        is_kkt_solve_success = solveKKT(step_lhs, step_rhs, false, stream, /*reuse_tau_den=*/true);
         PROFILE_END(time_combined_solve);
 
         // Check for combined KKT solve failure
