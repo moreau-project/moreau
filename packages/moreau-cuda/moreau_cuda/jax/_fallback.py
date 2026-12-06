@@ -11,7 +11,7 @@ from jax import custom_vjp
 
 from moreau._types import JaxSolution, JaxSolveInfo
 
-from ._solver import _SOLVER_REGISTRY
+from ._solver import JaxSolverCuda
 
 # =============================================================================
 # Fallback: pure_callback-based solve (when FFI not available)
@@ -19,7 +19,7 @@ from ._solver import _SOLVER_REGISTRY
 
 
 def _solve_fallback_callback(
-    solver_id: int,
+    solver_wrapper: JaxSolverCuda,
     P_data: np.ndarray,
     A_data: np.ndarray,
     q: np.ndarray,
@@ -38,8 +38,6 @@ def _solve_fallback_callback(
     `JaxSolution` is a 4-field NamedTuple `(x, z, s, z_x)` and constructing
     it with only 3 fields raises TypeError.)
     """
-    solver_wrapper = _SOLVER_REGISTRY[solver_id]
-
     P_data = np.asarray(P_data, dtype=np.float64)
     A_data = np.asarray(A_data, dtype=np.float64)
     q = np.asarray(q, dtype=np.float64)
@@ -123,7 +121,7 @@ def _solve_fallback_callback(
 
 
 def _backward_fallback_callback(
-    solver_id: int,
+    solver_wrapper: JaxSolverCuda,
     dx: np.ndarray,
     dz: np.ndarray,
     ds: np.ndarray,
@@ -137,8 +135,6 @@ def _backward_fallback_callback(
     s: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Callback function for backward pass fallback."""
-    solver_wrapper = _SOLVER_REGISTRY[solver_id]
-
     dx = np.asarray(dx, dtype=np.float64)
     dz = np.asarray(dz, dtype=np.float64)
     ds = np.asarray(ds, dtype=np.float64)
@@ -190,9 +186,11 @@ def _backward_fallback_callback(
     return dP, dA, dq, db
 
 
+# Carry the solver through the VJP and into the staged callbacks. A compiled
+# solve or a pullback can then run after its original Solver goes out of scope.
 @partial(custom_vjp, nondiff_argnums=(0,))
 def _solve_fallback(
-    solver_id: int,
+    solver_wrapper: JaxSolverCuda,
     P_data: jnp.ndarray,
     A_data: jnp.ndarray,
     q: jnp.ndarray,
@@ -207,7 +205,6 @@ def _solve_fallback(
     Returns 10 arrays: x, z, s, z_x, status, obj_val,
                       iterations, solve_time, setup_time, construction_time
     """
-    solver_wrapper = _SOLVER_REGISTRY[solver_id]
     n, m = solver_wrapper._n, solver_wrapper._m
     total_xn = solver_wrapper._total_xn
 
@@ -240,7 +237,7 @@ def _solve_fallback(
 
     x, z, s, z_x, status, obj_val, iterations, solve_time, setup_time, construction_time = (
         jax.pure_callback(
-            partial(_solve_fallback_callback, solver_id),
+            partial(_solve_fallback_callback, solver_wrapper),
             (
                 x_shape,
                 z_shape,
@@ -269,7 +266,7 @@ def _solve_fallback(
 
 
 def _solve_fallback_fwd(
-    solver_id: int,
+    solver_wrapper: JaxSolverCuda,
     P_data: jnp.ndarray,
     A_data: jnp.ndarray,
     q: jnp.ndarray,
@@ -281,7 +278,7 @@ def _solve_fallback_fwd(
 ) -> Tuple[Tuple[jnp.ndarray, ...], tuple]:
     """Forward pass with saved residuals for backward."""
     x, z, s, z_x, status, obj_val, iterations, solve_time, setup_time, construction_time = (
-        _solve_fallback(solver_id, P_data, A_data, q, b, warm_x, warm_z, warm_s, warm_z_x)
+        _solve_fallback(solver_wrapper, P_data, A_data, q, b, warm_x, warm_z, warm_s, warm_z_x)
     )
     # The callback re-solves from the inputs before differentiating, so it
     # does not need to retain the direct-dual solution in the residuals.
@@ -300,7 +297,7 @@ def _solve_fallback_fwd(
     ), residuals
 
 
-def _solve_fallback_bwd(solver_id: int, residuals, g):
+def _solve_fallback_bwd(solver_wrapper: JaxSolverCuda, residuals, g):
     """Backward pass via pure_callback.
 
     Receives 10 gradients and uses the first four solution cotangents.
@@ -321,7 +318,6 @@ def _solve_fallback_bwd(solver_id: int, residuals, g):
         _dconstruction_time,
     ) = g
 
-    solver_wrapper = _SOLVER_REGISTRY[solver_id]
     n, m = solver_wrapper._n, solver_wrapper._m
     nnzP, nnzA = solver_wrapper._nnzP, solver_wrapper._nnzA
 
@@ -338,7 +334,7 @@ def _solve_fallback_bwd(solver_id: int, residuals, g):
         db_shape = jax.ShapeDtypeStruct((batch_size, m), jnp.float64)
 
     dP, dA, dq, db = jax.pure_callback(
-        partial(_backward_fallback_callback, solver_id),
+        partial(_backward_fallback_callback, solver_wrapper),
         (dP_shape, dA_shape, dq_shape, db_shape),
         dx,
         dz,
@@ -362,7 +358,7 @@ _solve_fallback.defvjp(_solve_fallback_fwd, _solve_fallback_bwd)
 
 
 def _solve_fallback_with_solution(
-    solver_id: int,
+    solver_wrapper: JaxSolverCuda,
     wrapper_construction_time: float,
     P_data: jnp.ndarray,
     A_data: jnp.ndarray,
@@ -381,7 +377,7 @@ def _solve_fallback_with_solution(
         solve_time,
         setup_time,
         _callback_construction_time,
-    ) = _solve_fallback(solver_id, P_data, A_data, q, b)
+    ) = _solve_fallback(solver_wrapper, P_data, A_data, q, b)
     solution = JaxSolution(x=x, z=z, s=s, z_x=z_x)
     # Use wrapper construction time instead of callback-returned value (which is 0.0)
     info = JaxSolveInfo(
@@ -396,7 +392,7 @@ def _solve_fallback_with_solution(
 
 
 def _solve_fallback_warm_with_solution(
-    solver_id: int,
+    solver_wrapper: JaxSolverCuda,
     wrapper_construction_time: float,
     P_data: jnp.ndarray,
     A_data: jnp.ndarray,
@@ -419,7 +415,7 @@ def _solve_fallback_warm_with_solution(
         solve_time,
         setup_time,
         _callback_construction_time,
-    ) = _solve_fallback(solver_id, P_data, A_data, q, b, warm_x, warm_z, warm_s, warm_z_x)
+    ) = _solve_fallback(solver_wrapper, P_data, A_data, q, b, warm_x, warm_z, warm_s, warm_z_x)
     solution = JaxSolution(x=x, z=z, s=s, z_x=z_x)
     info = JaxSolveInfo(
         status=status,

@@ -1,8 +1,9 @@
-"""The JaxSolverCuda class and its global solver registry."""
+"""CUDA solver state for the JAX FFI and callback paths."""
 
+import atexit
 from functools import partial
 from typing import Optional
-import atexit
+from weakref import WeakSet
 
 import numpy as np
 
@@ -14,25 +15,18 @@ from moreau._types import Cones, Settings
 from ._ffi import _get_ffi_lib, ffi_available
 from ._lowering import _make_ffi_solve_fn, _make_ffi_solve_warm_fn
 
-# =============================================================================
-# Global Solver Registry (Python side - for fallback only)
-# =============================================================================
-
-_SOLVER_REGISTRY = {}
+# Track fallback solvers weakly for CUDA cleanup at interpreter shutdown.
+_LIVE_FALLBACK_SOLVERS: "WeakSet[JaxSolverCuda]" = WeakSet()
 
 
 def _cleanup_solvers():
-    """Clean up all solver instances before Python shutdown.
+    """Release live fallback solvers' native resources before Python shutdown.
 
     This prevents "driver shutting down" errors by explicitly releasing
     CUDA resources before the CUDA driver starts its shutdown sequence.
     """
-    global _SOLVER_REGISTRY
-    if _SOLVER_REGISTRY is not None:
-        for solver in list(_SOLVER_REGISTRY.values()):
-            if hasattr(solver, "_cuda_solvers"):
-                solver._cuda_solvers.clear()
-        _SOLVER_REGISTRY.clear()
+    for solver in list(_LIVE_FALLBACK_SOLVERS):
+        solver._cuda_solvers.clear()
 
 
 atexit.register(_cleanup_solvers)
@@ -241,9 +235,8 @@ class JaxSolverCuda:
         )
         self._cuda_solvers = {}
 
-        # Register in Python registry (for fallback mode)
-        self._solver_id = id(self)
-        _SOLVER_REGISTRY[self._solver_id] = self
+        if not self._use_ffi:
+            _LIVE_FALLBACK_SOLVERS.add(self)
 
         self._pending_warm_start = None
         self._ffi_solve_warm_fn = None
@@ -270,43 +263,6 @@ class JaxSolverCuda:
             )
             self._cuda_solvers[key] = solver
         return self._cuda_solvers[key]
-
-    def __del__(self):
-        """Clean up registered solvers.
-
-        Note: We explicitly clear CUDA solver references to avoid "driver shutting down"
-        errors during Python interpreter shutdown. The order of cleanup matters.
-        """
-        # Clear CUDA solvers first (before registry cleanup)
-        if hasattr(self, "_cuda_solvers"):
-            self._cuda_solvers.clear()
-
-        # Clear GPU arrays to release JAX references
-        for attr in (
-            "_P_row_offsets_gpu",
-            "_P_col_indices_gpu",
-            "_A_row_offsets_gpu",
-            "_A_col_indices_gpu",
-            "_soc_dims_gpu",
-            "_psd_dims_gpu",
-            "_power_alphas_gpu",
-            "_gen_power_alphas_gpu",
-            "_gen_power_dim1s_gpu",
-            "_gen_power_dim2s_gpu",
-        ):
-            if hasattr(self, attr):
-                try:
-                    delattr(self, attr)
-                except Exception:
-                    pass
-
-        # Remove from registry
-        if hasattr(self, "_solver_id"):
-            try:
-                if _SOLVER_REGISTRY is not None and self._solver_id in _SOLVER_REGISTRY:
-                    del _SOLVER_REGISTRY[self._solver_id]
-            except (TypeError, KeyError, ReferenceError):
-                pass  # Registry may be None during interpreter shutdown
 
     @property
     def solve(self):
@@ -362,7 +318,7 @@ class JaxSolverCuda:
         else:
             from ._fallback import _solve_fallback_with_solution
 
-            return partial(_solve_fallback_with_solution, self._solver_id, self._construction_time)
+            return partial(_solve_fallback_with_solution, self, self._construction_time)
 
     @property
     def solve_warm(self):
@@ -418,6 +374,4 @@ class JaxSolverCuda:
         else:
             from ._fallback import _solve_fallback_warm_with_solution
 
-            return partial(
-                _solve_fallback_warm_with_solution, self._solver_id, self._construction_time
-            )
+            return partial(_solve_fallback_warm_with_solution, self, self._construction_time)

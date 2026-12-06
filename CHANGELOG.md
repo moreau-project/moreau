@@ -10,6 +10,10 @@ All notable changes to Moreau are documented here. The format follows
 
 ### Fixed
 
+- A module-level registry kept dropped CUDA JAX solvers alive. Fallback
+  callbacks now retain the solver state they need, and shutdown tracks
+  those solvers weakly (#132).
+
 - Updated examples to the current `moreau.torch.Solver.solve(P, A, q, b)`
   signature and made them run on CPU-only machines. Corrected the quickstart
   constraint signs and kept the basic-usage and PSD guide problem data
